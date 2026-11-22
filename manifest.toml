@@ -1,0 +1,26 @@
+# M6 sample: Port A I2C, M5-Bus GPIO / ADC / PWM, the debug UART and SPI.
+# Nothing is opened until you ask, so the self-check can use every pin.
+# The service wakes on a falling edge on bus.G48 (a button to GND).
+id          = "com.tab5os.portdemo"
+name        = "Ports demo"
+version     = "1.0.0"
+entry       = "main.lua"
+memory_mb   = 1
+permissions = ["i2c:porta", "i2c:sys", "gpio:bus", "uart:debug", "spi:bus"]
+
+[[commands]]
+id    = "selfcheck"
+title = "Ports demo: self-check"
+
+[[commands]]
+id    = "scan"
+title = "Ports demo: scan Port A"
+
+[[commands]]
+id    = "monitor"
+title = "Ports demo: UART monitor on/off"
+
+[service]
+entry    = "service.lua"
+start    = "on_trigger"
+triggers = ["gpio:bus.G48:falling"]
