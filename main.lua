@@ -1,9 +1,6 @@
--- Ports demo: the M6 port APIs on Port A and the M5-Bus, keyboard first.
---   S  scan Port A        A  read the ADC on bus.G16
---   P  PWM on bus.G17     +/-  PWM duty
---   W  watch bus.G2 (input, pull-up: a button to GND counts presses)
---   U  UART monitor on the M5-Bus debug pins (RX G7), 115200 8N1
--- Command palette: "Ports demo: self-check" runs the M6 self-check.
+-- Ports demo / IO Workbench (v2): interactive Port A I2C, multi-pin ADC,
+-- configurable PWM (freq & duty), GPIO edge watch, UART debug monitor, SPI
+-- transfer tester, and full M6 17-step port self-check.
 local ui    = require "tb.ui"
 local i2c   = require "tb.i2c"
 local gpio  = require "tb.gpio"
@@ -14,13 +11,23 @@ local spi   = require "tb.spi"
 local timer = require "tb.timer"
 local check = require "selfcheck"
 
-local s = ui.state{ status = "S scan  A ADC  P PWM  W watch G2", log = {} }
+local ADC_PINS  = { "bus.G16", "bus.G17", "bus.G51", "bus.G52", "ext.G49" }
+local PWM_FREQS = { 500, 1000, 2000, 5000, 10000 }
+local adc_idx, freq_idx = 1, 2
+local s = ui.state{ status = "", log = {} }
 local pwm_ch, duty, watch, presses = nil, 0.5, nil, 0
+local monitor
+
+local function update_status()
+  s.status = string.format("ADC:%s · PWM:%s (%dHz %d%%) · Watch:%s (%d) · UART:%s",
+    ADC_PINS[adc_idx], pwm_ch and "ON" or "off", PWM_FREQS[freq_idx], math.floor(duty * 100 + 0.5),
+    watch and "G2" or "off", presses, monitor and "ON" or "off")
+end
 
 local function log(line)
   local l = s.log
   table.insert(l, 1, os.date("%H:%M:%S  ") .. line)
-  if #l > 100 then table.remove(l) end
+  if #l > 150 then table.remove(l) end
   s.log = l
 end
 
@@ -32,13 +39,14 @@ end
 
 local function scan()
   local found, err = i2c.scan("porta")
-  if not found then log("Port A scan: " .. err) return end
+  if not found then log("Port A scan: " .. err); return end
   log(#found == 0 and "Port A: no devices" or ("Port A: " .. hex(found)))
 end
 
 local function read_adc()
-  local mv, raw = adc.read("bus.G16", 16)
-  log(mv and string.format("bus.G16: %d mV (raw %d)", mv, raw) or ("ADC: " .. raw))
+  local pin = ADC_PINS[adc_idx]
+  local mv, raw = adc.read(pin, 16)
+  log(mv and string.format("%s: %d mV (raw %d)", pin, mv, raw) or ("ADC " .. pin .. ": " .. tostring(raw)))
 end
 
 local function toggle_pwm()
@@ -47,23 +55,33 @@ local function toggle_pwm()
     pwm_ch = nil
     log("PWM off")
   else
-    pwm_ch = pwm.open("bus.G17", 1000, duty)
-    log(string.format("PWM on bus.G17: 1 kHz, %d%%", duty * 100))
+    local hz = PWM_FREQS[freq_idx]
+    pwm_ch = pwm.open("bus.G17", hz, duty)
+    log(string.format("PWM on bus.G17: %d Hz, %d%%", hz, math.floor(duty * 100 + 0.5)))
   end
+  update_status()
 end
 
 local function set_duty(d)
   duty = math.max(0, math.min(1, d))
   if pwm_ch then pwm_ch:duty(duty) end
-  log(string.format("duty %d%%", duty * 100))
+  log(string.format("PWM duty %d%%", math.floor(duty * 100 + 0.5)))
+  update_status()
 end
 
-local monitor
+local function cycle_freq()
+  freq_idx = freq_idx % #PWM_FREQS + 1
+  if pwm_ch then pwm_ch:freq(PWM_FREQS[freq_idx]) end
+  log("PWM freq " .. PWM_FREQS[freq_idx] .. " Hz")
+  update_status()
+end
+
 local function toggle_monitor()
   if monitor then
     monitor:close()
     monitor = nil
     log("UART monitor off")
+    update_status()
     return
   end
   monitor = uart.open("debug", { baud = 115200 })
@@ -72,6 +90,7 @@ local function toggle_monitor()
     log("rx: " .. line)
   end)
   log("UART monitor on bus.G7 (RX), 115200 8N1")
+  update_status()
 end
 
 local function toggle_watch()
@@ -79,13 +98,32 @@ local function toggle_watch()
     watch:close()
     watch = nil
     log("stopped watching bus.G2")
+    update_status()
     return
   end
   watch = gpio.open("bus.G2", { pull = "up", edge = "falling", debounce = 10 }, function(level)
     presses = presses + 1
     log("bus.G2 pressed (" .. presses .. ")")
+    update_status()
   end)
   log("watching bus.G2: connect it to GND")
+  update_status()
+end
+
+local function test_spi()
+  local ok, d = pcall(spi.open, "bus", { cs = "bus.G45", mode = 0, hz = 1000000 })
+  if not ok or not d then log("SPI open failed: " .. tostring(d)); return end
+  local r = d:transfer{ 0x9F, 0x00, 0x00, 0x00 }
+  d:close()
+  log(r and ("SPI JEDEC probe (CS G45): " .. hex(r)) or "SPI transfer failed")
+end
+
+local function release_all()
+  if pwm_ch then pwm_ch:close(); pwm_ch = nil end
+  if watch then watch:close(); watch = nil end
+  if monitor then monitor:close(); monitor = nil end
+  log("Released all active port handles")
+  update_status()
 end
 
 local win = ui.window{
@@ -95,27 +133,29 @@ local win = ui.window{
     ui.row{
       ui.button{ "Scan Port A", key = "s", on_press = scan },
       ui.button{ "ADC", key = "a", on_press = read_adc },
+      ui.button{ "ADC Pin", key = "g", on_press = function()
+        adc_idx = adc_idx % #ADC_PINS + 1; update_status(); read_adc()
+      end },
       ui.button{ "PWM", key = "p", on_press = toggle_pwm },
+      ui.button{ "Freq", key = "f", on_press = cycle_freq },
+    },
+    ui.row{
       ui.button{ "Watch G2", key = "w", on_press = toggle_watch },
       ui.button{ "UART", key = "u", on_press = toggle_monitor },
+      ui.button{ "SPI Probe", key = "i", on_press = test_spi },
+      ui.button{ "Release All", key = "x", on_press = release_all },
+      ui.button{ "Clear", key = "Ctrl+K", on_press = function() s.log = {} end },
     },
     ui.list{ items = s.bind.log, grow = 1 },
   },
 }
-win:on_key("+", function() set_duty(duty + 0.1) end)
-win:on_key("-", function() set_duty(duty - 0.1) end)
+win:command{ id = "duty_up", title = "PWM duty +10%", keys = "+", fn = function() set_duty(duty + 0.1) end }
+win:command{ id = "duty_dn", title = "PWM duty -10%", keys = "-", fn = function() set_duty(duty - 0.1) end }
 
 -- ---- self-check (M6: Port A I2C, M5-Bus GPIO/ADC/PWM, UART, SPI) ----------------------------
 
-local function closeall(...)
-  for _, h in ipairs{ ... } do pcall(function() h:close() end) end
-end
-
 local function selfcheck()
-  -- The demo's own handles would hold the pins: drop them first.
-  if pwm_ch then pwm_ch:close() pwm_ch = nil end
-  if watch then watch:close() watch = nil end
-  if monitor then monitor:close() monitor = nil end
+  release_all()
   local found = {}
   return check.run{
     { "porta_i2c_open", function()
@@ -167,8 +207,6 @@ local function selfcheck()
         return "PASS", "bus.G3 pull-up 1, pull-down 0"
       end },
     { "bus_gpio_edge", function()
-        -- Open drain with a pull-up: driving it low and releasing it makes real
-        -- edges on the pad, through the interrupt, debounce and callback path.
         local seen = {}
         local p = gpio.open("bus.G4", { mode = "od", pull = "up", value = 1, edge = "both", debounce = 2 },
           function(level) seen[#seen + 1] = level end)
@@ -203,7 +241,7 @@ local function selfcheck()
         p:duty(0.25)
         p:freq(2000)
         local hz, d = p:freq(), p:duty()
-        local q = pwm.open("bus.G45", { freq = 2000, duty = 0.75 })    -- shares the 2 kHz timer
+        local q = pwm.open("bus.G45", { freq = 2000, duty = 0.75 })
         q:close()
         p:close()
         if hz ~= 2000 or math.abs(d - 0.25) > 1e-6 then return "FAIL", string.format("%d Hz %.2f", hz, d) end
@@ -222,7 +260,7 @@ local function selfcheck()
     { "spi_bus", function()
         local d = spi.open("bus", { cs = "bus.G45", mode = 0, hz = 1000000 })
         local r = d:transfer{ 0x9F, 0, 0, 0 }
-        local big = d:transfer(string.rep("\0", 256))       -- the DMA path
+        local big = d:transfer(string.rep("\0", 256))
         d:close()
         if not r or #r ~= 4 or not big or #big ~= 256 then return "FAIL", "short transfer" end
         return "PASS", string.format("4 + 256 bytes clocked, MISO idle 0x%02x", r[2])
@@ -254,3 +292,5 @@ function on_command(id)
     toggle_monitor()
   end
 end
+
+update_status()
