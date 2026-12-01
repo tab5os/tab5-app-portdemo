@@ -1,6 +1,7 @@
--- Ports demo / IO Workbench (v2): interactive Port A I2C, multi-pin ADC,
--- configurable PWM (freq & duty), GPIO edge watch, UART debug monitor, SPI
--- transfer tester, and full M6 17-step port self-check.
+-- Ports demo: Port A I2C, M5-Bus ADC / PWM / GPIO edges, the debug UART and
+-- SPI, one button or key each, plus the M6 port self-check (palette).
+--   S scans Port A, A reads the ADC (G picks the pin), P PWM on/off (F frequency, +/- duty),
+--   O UART monitor on/off, W watches bus.G2 for presses, I probes SPI, X releases everything
 local ui    = require "tb.ui"
 local i2c   = require "tb.i2c"
 local gpio  = require "tb.gpio"
@@ -14,39 +15,75 @@ local check = require "selfcheck"
 local ADC_PINS  = { "bus.G16", "bus.G17", "bus.G51", "bus.G52", "ext.G49" }
 local PWM_FREQS = { 500, 1000, 2000, 5000, 10000 }
 local adc_idx, freq_idx = 1, 2
-local s = ui.state{ status = "", log = {} }
+local s = ui.state{ table = "", status = "", log = {} }
 local pwm_ch, duty, watch, presses = nil, 0.5, nil, 0
 local monitor
+local compact = false
+local last_mv, last_scan = nil, nil
 
+local function khz(hz) return hz >= 1000 and (hz // 1000) .. " kHz" or hz .. " Hz" end
+local function short(pin) return compact and pin:gsub("^%a+%.", "") or pin end
+
+-- The state table (mono): one aligned row per port function.
 local function update_status()
-  s.status = string.format("ADC:%s · PWM:%s (%dHz %d%%) · Watch:%s (%d) · UART:%s",
-    ADC_PINS[adc_idx], pwm_ch and "ON" or "off", PWM_FREQS[freq_idx], math.floor(duty * 100 + 0.5),
-    watch and "G2" or "off", presses, monitor and "ON" or "off")
+  local pct = math.floor(duty * 100 + 0.5)
+  local rows
+  if compact then
+    rows = {
+      string.format("I2C   PA   %s", last_scan or "not scanned"),
+      string.format("ADC   %-4s %s", short(ADC_PINS[adc_idx]), last_mv and (last_mv .. " mV") or "-"),
+      string.format("PWM   G17  %-3s %s %d%%", pwm_ch and "on" or "off", khz(PWM_FREQS[freq_idx]), pct),
+      string.format("Watch G2   %-3s %d", watch and "on" or "off", presses),
+      string.format("UART  G6/7 %s", monitor and "on" or "off"),
+    }
+  else
+    rows = {
+      string.format("I2C    Port A    %s", last_scan or "not scanned"),
+      string.format("ADC    %-8s  %s", ADC_PINS[adc_idx], last_mv and (last_mv .. " mV") or "not read"),
+      string.format("PWM    bus.G17   %-3s  %s, duty %d%%", pwm_ch and "on" or "off", khz(PWM_FREQS[freq_idx]), pct),
+      string.format("Watch  bus.G2    %-3s  %d press%s", watch and "on" or "off", presses, presses == 1 and "" or "es"),
+      string.format("UART   debug     %-3s  115200 8N1, RX on bus.G7", monitor and "on" or "off"),
+    }
+  end
+  s.table = table.concat(rows, "\n")
 end
 
-local function log(line)
-  local l = s.log
-  table.insert(l, 1, os.date("%H:%M:%S  ") .. line)
-  if #l > 150 then table.remove(l) end
-  s.log = l
+-- The log is rebuilt at most 4 times a second (a chatty UART can't flood the UI).
+local log_lines, log_dirty, log_tmr = {}, false, nil
+local EMPTY_LOG = {}
+local function log_flush()
+  log_tmr = nil
+  if log_dirty then log_dirty = false s.log = #log_lines > 0 and log_lines or EMPTY_LOG end
 end
+local function log(line)
+  table.insert(log_lines, 1, os.date("%H:%M:%S  ") .. line)
+  if #log_lines > 150 then table.remove(log_lines) end
+  log_dirty = true
+  if not log_tmr then log_tmr = timer.after(250, log_flush) end
+end
+local function status(t) s.status = t or "" end
 
 local function hex(t)
   local out = {}
-  for i, v in ipairs(t) do out[i] = string.format("0x%02x", v) end
+  for i, v in ipairs(t) do out[i] = string.format("0x%02X", v) end
   return table.concat(out, " ")
 end
 
 local function scan()
   local found, err = i2c.scan("porta")
-  if not found then log("Port A scan: " .. err); return end
+  if not found then log("Port A scan: " .. tostring(err)) status("Scan failed: " .. tostring(err)) return end
+  last_scan = #found == 0 and "no devices" or hex(found)
   log(#found == 0 and "Port A: no devices" or ("Port A: " .. hex(found)))
+  status(string.format("Port A scanned: %d device%s", #found, #found == 1 and "" or "s"))
+  update_status()
 end
 
 local function read_adc()
   local pin = ADC_PINS[adc_idx]
   local mv, raw = adc.read(pin, 16)
+  last_mv = mv
   log(mv and string.format("%s: %d mV (raw %d)", pin, mv, raw) or ("ADC " .. pin .. ": " .. tostring(raw)))
+  update_status()
 end
 
 local function toggle_pwm()
@@ -56,8 +93,10 @@ local function toggle_pwm()
     log("PWM off")
   else
     local hz = PWM_FREQS[freq_idx]
-    pwm_ch = pwm.open("bus.G17", hz, duty)
-    log(string.format("PWM on bus.G17: %d Hz, %d%%", hz, math.floor(duty * 100 + 0.5)))
+    local ok, ch = pcall(pwm.open, "bus.G17", hz, duty)
+    if not ok then status("PWM: " .. tostring(ch):gsub("^.-:%d+: ", "")) return end
+    pwm_ch = ch
+    log(string.format("PWM on bus.G17: %s, duty %d%%", khz(hz), math.floor(duty * 100 + 0.5)))
   end
   update_status()
 end
@@ -72,7 +111,7 @@ end
 local function cycle_freq()
   freq_idx = freq_idx % #PWM_FREQS + 1
   if pwm_ch then pwm_ch:freq(PWM_FREQS[freq_idx]) end
-  log("PWM freq " .. PWM_FREQS[freq_idx] .. " Hz")
+  log("PWM frequency " .. khz(PWM_FREQS[freq_idx]))
   update_status()
 end
 
@@ -84,7 +123,9 @@ local function toggle_monitor()
     update_status()
     return
   end
-  monitor = uart.open("debug", { baud = 115200 })
+  local ok, m = pcall(uart.open, "debug", { baud = 115200 })
+  if not ok then status("UART: " .. tostring(m):gsub("^.-:%d+: ", "")) return end
+  monitor = m
   monitor:on_line(function(n, line)
     print("PORTDEMO rx " .. line)
     log("rx: " .. line)
@@ -97,7 +138,7 @@ local function toggle_watch()
   if watch then
     watch:close()
     watch = nil
-    log("stopped watching bus.G2")
+    log("Stopped watching bus.G2")
     update_status()
     return
   end
@@ -106,51 +147,79 @@ local function toggle_watch()
     log("bus.G2 pressed (" .. presses .. ")")
     update_status()
   end)
-  log("watching bus.G2: connect it to GND")
+  log("Watching bus.G2: connect it to GND")
   update_status()
 end
 
 local function test_spi()
   local ok, d = pcall(spi.open, "bus", { cs = "bus.G45", mode = 0, hz = 1000000 })
-  if not ok or not d then log("SPI open failed: " .. tostring(d)); return end
+  if not ok or not d then log("SPI open failed: " .. tostring(d)) return end
   local r = d:transfer{ 0x9F, 0x00, 0x00, 0x00 }
   d:close()
-  log(r and ("SPI JEDEC probe (CS G45): " .. hex(r)) or "SPI transfer failed")
+  log(r and ("SPI JEDEC ID (CS bus.G45): " .. hex(r)) or "SPI transfer failed")
 end
 
 local function release_all()
   if pwm_ch then pwm_ch:close(); pwm_ch = nil end
   if watch then watch:close(); watch = nil end
   if monitor then monitor:close(); monitor = nil end
-  log("Released all active port handles")
+  log("Released every port handle")
   update_status()
 end
 
+-- Buttons and keys: a refused permission or a busy pin is a status line, not a crash.
+local function safe(fn)
+  return function(...)
+    local ok, err = pcall(fn, ...)
+    if not ok then status((tostring(err):gsub("^.-:%d+: ", ""))) end
+  end
+end
+scan, read_adc, toggle_pwm, toggle_monitor, toggle_watch, test_spi, cycle_freq =
+  safe(scan), safe(read_adc), safe(toggle_pwm), safe(toggle_monitor), safe(toggle_watch), safe(test_spi), safe(cycle_freq)
+
+local function on_resize(w, width, height)
+  w:find("log"):hide(height < 320)   -- an overlay corner: the table and the buttons
+  -- Short labels below ~900 px (the four buttons need that much); the
+  -- table goes short in a split pane.
+  local short_labels = width < 900
+  for id, l in pairs{ b_scan = { "Scan Port A", "Scan" }, b_adc = { "Read ADC", "ADC" },
+                      b_pwm = { "PWM on/off", "PWM" }, b_uart = { "UART monitor", "UART" } } do
+    w:find(id):set_text(short_labels and l[2] or l[1])
+  end
+  local c = width < 720
+  if c == compact then return end
+  compact = c
+  update_status()
+end
 local win = ui.window{
   title = "Ports demo",
-  ui.column{
-    ui.text{ s.bind.status, style = "dim" },
+  on_resize = on_resize,
+  ui.column{ grow = 1,
+    ui.text{ s.bind.table, style = "mono" },
     ui.row{
-      ui.button{ "Scan Port A", key = "s", on_press = scan },
-      ui.button{ "ADC", key = "a", on_press = read_adc },
-      ui.button{ "ADC Pin", key = "g", on_press = function()
-        adc_idx = adc_idx % #ADC_PINS + 1; update_status(); read_adc()
-      end },
-      ui.button{ "PWM", key = "p", on_press = toggle_pwm },
-      ui.button{ "Freq", key = "f", on_press = cycle_freq },
+      ui.button{ "Scan Port A", id = "b_scan", key = "s", on_press = scan },
+      ui.button{ "Read ADC", id = "b_adc", key = "a", on_press = read_adc },
+      ui.button{ "PWM on/off", id = "b_pwm", key = "p", on_press = toggle_pwm },
+      ui.button{ "UART monitor", id = "b_uart", key = "o", on_press = toggle_monitor },
     },
-    ui.row{
-      ui.button{ "Watch G2", key = "w", on_press = toggle_watch },
-      ui.button{ "UART", key = "u", on_press = toggle_monitor },
-      ui.button{ "SPI Probe", key = "i", on_press = test_spi },
-      ui.button{ "Release All", key = "x", on_press = release_all },
-      ui.button{ "Clear", key = "Ctrl+K", on_press = function() s.log = {} end },
-    },
-    ui.list{ items = s.bind.log, grow = 1 },
+    ui.list{ items = s.bind.log, id = "log", grow = 1, empty = "Nothing is opened until you press a button" },
+    ui.text{ s.bind.status, style = "small" },
   },
 }
+win:command{ id = "adc_pin", title = "Next ADC pin", keys = "g", fn = function()
+  adc_idx = adc_idx % #ADC_PINS + 1
+  read_adc()
+end }
+win:command{ id = "freq", title = "Next PWM frequency", keys = "f", fn = cycle_freq }
 win:command{ id = "duty_up", title = "PWM duty +10%", keys = "+", fn = function() set_duty(duty + 0.1) end }
 win:command{ id = "duty_dn", title = "PWM duty -10%", keys = "-", fn = function() set_duty(duty - 0.1) end }
+win:command{ id = "watch", title = "Watch bus.G2 for presses", keys = "w", fn = toggle_watch }
+win:command{ id = "spi", title = "Probe SPI (JEDEC ID)", keys = "i", fn = test_spi }
+win:command{ id = "release", title = "Release all", keys = "x", fn = release_all }
+win:command{ id = "clear", title = "Clear log", keys = "Ctrl+K", fn = function()
+  log_lines, log_dirty = {}, false
+  s.log = EMPTY_LOG
+end }
 
 -- ---- self-check (M6: Port A I2C, M5-Bus GPIO/ADC/PWM, UART, SPI) ----------------------------
 
@@ -281,10 +350,10 @@ end
 
 function on_command(id)
   if id == "selfcheck" then
-    s.status = "Self-check running..."
+    status("Self-check running...")
     local ok, n = selfcheck()
-    s.status = string.format("Self-check %s: %d pass, %d skip, %d fail", ok and "passed" or "FAILED",
-                             n.PASS, n.SKIP, n.FAIL)
+    status(string.format("Self-check %s: %d pass, %d skip, %d fail", ok and "passed" or "FAILED",
+                         n.PASS, n.SKIP, n.FAIL))
     log(s.status)
   elseif id == "scan" then
     scan()
@@ -294,3 +363,4 @@ function on_command(id)
 end
 
 update_status()
+s.log = EMPTY_LOG
