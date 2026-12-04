@@ -10,7 +10,7 @@ local pwm   = require "tb.pwm"
 local uart  = require "tb.uart"
 local spi   = require "tb.spi"
 local timer = require "tb.timer"
-local check = require "selfcheck"
+local check = require "tb.selfcheck"
 
 local ADC_PINS  = { "bus.G16", "bus.G17", "bus.G51", "bus.G52", "ext.G49" }
 local PWM_FREQS = { 500, 1000, 2000, 5000, 10000 }
@@ -202,7 +202,7 @@ local win = ui.window{
       ui.button{ "PWM on/off", id = "b_pwm", key = "p", on_press = toggle_pwm },
       ui.button{ "UART monitor", id = "b_uart", key = "o", on_press = toggle_monitor },
     },
-    ui.list{ items = s.bind.log, id = "log", grow = 1, empty = "Nothing is opened until you press a button" },
+    ui.list{ items = s.bind.log, id = "log", grow = 1, empty = "Idle" },
     ui.text{ s.bind.status, style = "small" },
   },
 }
